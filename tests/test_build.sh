@@ -71,6 +71,23 @@ done
 echo "✅ 版本号与源码一致"
 cmp "$PROJECT_DIR/OPPOThemeTool/Python/processor.py" "$APP_DIR/Contents/Resources/processor.py"
 
+echo "验证内置脚本及原生调用链..."
+OPPO_PROCESSOR_FILE="$APP_DIR/Contents/Resources/processor.py" /usr/bin/python3 -B tests/test_roundtrip.py
+
+# Do not launch the user's UI or change installed apps. A temporary native
+# executable uses the same Bundle.main lookup and Process bridge as the app.
+BRIDGE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/oppo-bridge.XXXXXX")
+trap 'rm -rf "$BRIDGE_DIR"' EXIT
+mkdir -p "$BRIDGE_DIR/Smoke.app/Contents/MacOS" "$BRIDGE_DIR/Smoke.app/Contents/Resources" "$BRIDGE_DIR/fixtures"
+cp "$APP_DIR/Contents/Resources/processor.py" "$BRIDGE_DIR/Smoke.app/Contents/Resources/"
+cp "$APP_DIR/Contents/Info.plist" "$BRIDGE_DIR/Smoke.app/Contents/"
+/usr/libexec/PlistBuddy -c 'Set :CFBundleExecutable Smoke' "$BRIDGE_DIR/Smoke.app/Contents/Info.plist"
+xcrun swiftc -parse-as-library -D COMMAND_LINE_BUILD \
+    OPPOThemeTool/Sources/UnpackView.swift tests/bridge_smoke.swift \
+    -o "$BRIDGE_DIR/Smoke.app/Contents/MacOS/Smoke"
+"$BRIDGE_DIR/Smoke.app/Contents/MacOS/Smoke" "$BRIDGE_DIR/fixtures"
+codesign --verify --deep --strict "$APP_DIR"
+
 echo "验证 ZIP 和 DMG 安装包..."
 if [ -f "$BUILD_DIR/OPPO主题打包解包工具-universal.zip" ]; then
     echo "✅ ZIP 安装包已生成"

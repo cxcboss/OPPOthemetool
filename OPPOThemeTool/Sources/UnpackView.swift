@@ -1,370 +1,147 @@
 import SwiftUI
+import UniformTypeIdentifiers
+
+enum ThemeOperation: String {
+    case unpack, pack
+
+    var label: String { self == .unpack ? "解包" : "打包" }
+    var inputLabel: String { self == .unpack ? "选择主题或文件夹" : "选择主题文件夹" }
+
+    func accepts(_ url: URL) -> Bool {
+        let kind = try? url.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey])
+        return kind?.isDirectory == true ||
+            (self == .unpack && kind?.isRegularFile == true && url.pathExtension.lowercased() == "theme")
+    }
+}
 
 struct UnpackView: View {
-    @State private var selectedPath: String = ""
-    @State private var isProcessing = false
-    @State private var statusMessage = "拖入主题文件夹到此处\n或点击选择"
-    @State private var statusColor: Color = .gray
-    @State private var outputPath = ""
-
-    var body: some View {
-        VStack(spacing: 20) {
-            Text("OPPO主题解包工具")
-                .font(.title)
-                .fontWeight(.bold)
-                .padding(.top, 20)
-
-            FolderDropView(
-                selectedPath: $selectedPath,
-                isProcessing: $isProcessing,
-                statusMessage: $statusMessage,
-                statusColor: $statusColor,
-                placeholder: "拖入主题文件夹到此处\n或点击选择",
-                onDropped: { path in
-                    processUnpack(path: path)
-                }
-            )
-            .frame(height: 150)
-            .padding(.horizontal)
-
-            if !selectedPath.isEmpty {
-                HStack {
-                    Image(systemName: "folder.fill")
-                        .foregroundColor(.blue)
-                    Text(selectedPath.split(separator: "/").last.map(String.init) ?? selectedPath)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-                .font(.footnote)
-                .foregroundColor(.secondary)
-                .padding(.horizontal)
-            }
-
-            if !statusMessage.isEmpty {
-                Text(statusMessage)
-                    .foregroundColor(statusColor)
-                    .font(.footnote)
-                    .padding(.horizontal)
-                    .multilineTextAlignment(.center)
-            }
-
-            if !outputPath.isEmpty {
-                HStack {
-                    Image(systemName: "checkmark.circle.fill")
-                        .foregroundColor(.green)
-                    Text("输出目录: \(outputPath)")
-                        .font(.footnote)
-                        .foregroundColor(.secondary)
-                }
-                .padding(.horizontal)
-            }
-
-            Spacer()
-
-            Button(action: {
-                if !selectedPath.isEmpty {
-                    processUnpack(path: selectedPath)
-                }
-            }) {
-                HStack {
-                    if isProcessing {
-                        ProgressView()
-                            .progressViewStyle(CircularProgressViewStyle(tint: .white))
-                    }
-                    Text(isProcessing ? "解压中..." : "开始解压")
-                }
-                .frame(maxWidth: .infinity)
-                .padding()
-                .background((selectedPath.isEmpty || isProcessing) ? Color.gray : Color.blue)
-                .foregroundColor(.white)
-                .cornerRadius(10)
-            }
-            .disabled(selectedPath.isEmpty || isProcessing)
-            .padding(.horizontal)
-            .padding(.bottom, 20)
-        }
-    }
-
-    private func processUnpack(path: String) {
-        guard !path.isEmpty else { return }
-
-        isProcessing = true
-        statusMessage = "正在解压..."
-        statusColor = .orange
-        outputPath = ""
-
-        DispatchQueue.global(qos: .userInitiated).async {
-            let parentPath = (path as NSString).deletingLastPathComponent
-            let result = runPythonScript(mode: "unpack", path: path, parentPath: parentPath)
-
-            DispatchQueue.main.async {
-                isProcessing = false
-
-                if result.success {
-                    statusMessage = result.message ?? "解压完成"
-                    statusColor = .green
-                    outputPath = result.outputFolder ?? ""
-                    selectedPath = ""
-                } else {
-                    statusMessage = result.error ?? "解压失败"
-                    statusColor = .red
-                }
-            }
-        }
-    }
+    var body: some View { ThemeJobView(operation: .unpack) }
 }
 
 struct PackView: View {
-    @State private var selectedPath: String = ""
-    @State private var isProcessing = false
-    @State private var statusMessage = "拖入需要打包的文件夹到此处\n或点击选择"
-    @State private var statusColor: Color = .gray
-    @State private var outputPath = ""
+    var body: some View { ThemeJobView(operation: .pack) }
+}
+
+// Both tabs share the same input, busy, retry, and output states.
+private struct ThemeJobView: View {
+    let operation: ThemeOperation
+    @State private var source: URL?
+    @State private var output: URL?
+    @State private var failure: String?
+    @State private var busy = false
+    @State private var targeted = false
 
     var body: some View {
-        VStack(spacing: 20) {
-            Text("OPPO主题打包工具")
-                .font(.title)
-                .fontWeight(.bold)
-                .padding(.top, 20)
-
-            FolderDropView(
-                selectedPath: $selectedPath,
-                isProcessing: $isProcessing,
-                statusMessage: $statusMessage,
-                statusColor: $statusColor,
-                placeholder: "拖入需要打包的文件夹到此处\n或点击选择",
-                onDropped: { path in
-                    processPack(path: path)
-                }
-            )
-            .frame(height: 150)
-            .padding(.horizontal)
-
-            if !selectedPath.isEmpty {
-                HStack {
-                    Image(systemName: "folder.fill")
-                        .foregroundColor(.blue)
-                    Text(selectedPath.split(separator: "/").last.map(String.init) ?? selectedPath)
+        VStack(alignment: .leading, spacing: 16) {
+            Button(action: choose) {
+                VStack(spacing: 8) {
+                    Image(systemName: "folder")
+                        .font(.title2)
+                    Text(source?.lastPathComponent ?? operation.inputLabel)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
-                .font(.footnote)
-                .foregroundColor(.secondary)
-                .padding(.horizontal)
+                .frame(maxWidth: .infinity, minHeight: 104)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.bordered)
+            .disabled(busy)
+            .overlay(RoundedRectangle(cornerRadius: 6)
+                .stroke(targeted && !busy ? Color.accentColor : .clear, lineWidth: 2)
+                .allowsHitTesting(false))
+            .onDrop(of: [.fileURL], isTargeted: $targeted, perform: receiveDrop)
+            .accessibilityLabel(operation.inputLabel)
 
-            if !statusMessage.isEmpty {
-                Text(statusMessage)
-                    .foregroundColor(statusColor)
-                    .font(.footnote)
-                    .padding(.horizontal)
-                    .multilineTextAlignment(.center)
+            if let failure = failure {
+                Label(failure, systemImage: "exclamationmark.triangle")
+                    .foregroundColor(.red)
+                    .textSelection(.enabled)
+                    .font(.callout)
             }
-
-            if !outputPath.isEmpty {
-                HStack {
+            if let url = output {
+                HStack(spacing: 8) {
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundColor(.green)
-                    Text("输出文件: \(outputPath)")
-                        .font(.footnote)
-                        .foregroundColor(.secondary)
-                }
-                .padding(.horizontal)
-            }
-
-            Spacer()
-
-            Button(action: {
-                if !selectedPath.isEmpty {
-                    processPack(path: selectedPath)
-                }
-            }) {
-                HStack {
-                    if isProcessing {
-                        ProgressView()
-                            .progressViewStyle(CircularProgressViewStyle(tint: .white))
+                    Text(url.lastPathComponent)
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                    Spacer(minLength: 8)
+                    Button("在访达中显示") {
+                        NSWorkspace.shared.activateFileViewerSelecting([url])
                     }
-                    Text(isProcessing ? "打包中..." : "开始打包")
-                }
-                .frame(maxWidth: .infinity)
-                .padding()
-                .background((selectedPath.isEmpty || isProcessing) ? Color.gray : Color.green)
-                .foregroundColor(.white)
-                .cornerRadius(10)
-            }
-            .disabled(selectedPath.isEmpty || isProcessing)
-            .padding(.horizontal)
-            .padding(.bottom, 20)
-        }
-    }
-
-    private func processPack(path: String) {
-        guard !path.isEmpty else { return }
-
-        isProcessing = true
-        statusMessage = "正在打包..."
-        statusColor = .orange
-        outputPath = ""
-
-        DispatchQueue.global(qos: .userInitiated).async {
-            let result = runPythonScript(mode: "pack", path: path)
-
-            DispatchQueue.main.async {
-                isProcessing = false
-
-                if result.success {
-                    statusMessage = result.message ?? "打包完成"
-                    statusColor = .green
-                    outputPath = result.outputFile ?? result.outputFolder ?? ""
-                    selectedPath = ""
-                } else {
-                    statusMessage = result.error ?? "打包失败"
-                    statusColor = .red
                 }
             }
+            Spacer(minLength: 0)
+            HStack(spacing: 8) {
+                if busy {
+                    ProgressView().controlSize(.small)
+                    Text("正在" + operation.label + "…").foregroundColor(.secondary)
+                }
+                Spacer(minLength: 8)
+                Button("开始" + operation.label, action: run)
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(busy || source == nil)
+            }
         }
-    }
-}
-
-struct FolderDropView: NSViewRepresentable {
-    @Binding var selectedPath: String
-    @Binding var isProcessing: Bool
-    @Binding var statusMessage: String
-    @Binding var statusColor: Color
-    let placeholder: String
-    let onDropped: (String) -> Void
-
-    func makeNSView(context: NSViewRepresentableContext<FolderDropView>) -> NSView {
-        let view = DroppableView()
-        view.placeholderText = placeholder
-        view.onDrop = { path in
-            guard !isProcessing else { return }
-            selectedPath = path
-            updateStatus(for: path)
-            onDropped(path)
-        }
-        view.onClick = {
-            guard !isProcessing else { return }
-            openPanel()
-        }
-        return view
+        .padding(24)
     }
 
-    func updateNSView(_ nsView: NSView, context: NSViewRepresentableContext<FolderDropView>) {
-    }
-
-    private func updateStatus(for path: String) {
-        statusMessage = "已选择: \((path as NSString).lastPathComponent)"
-        statusColor = .green
-    }
-
-    private func openPanel() {
+    private func choose() {
+        guard !busy else { return }
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
-        panel.canChooseFiles = false
+        panel.canChooseFiles = operation == .unpack
         panel.allowsMultipleSelection = false
-
+        if operation == .unpack, let type = UTType(filenameExtension: "theme") {
+            panel.allowedContentTypes = [.folder, type]
+        }
         if panel.runModal() == .OK, let url = panel.url {
-            selectedPath = url.path
-            updateStatus(for: url.path)
-            onDropped(url.path)
+            select(url)
         }
     }
-}
 
-class DroppableView: NSView {
-    var onDrop: ((String) -> Void)?
-    var onClick: (() -> Void)?
-    var placeholderText: String = "拖入文件夹到此处\n或点击选择"
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        commonInit()
-    }
-
-    required init?(coder: NSCoder) {
-        super.init(coder: coder)
-        commonInit()
-    }
-
-    private func commonInit() {
-        registerForDraggedTypes([.fileURL])
-        self.layer?.cornerRadius = 12
-        self.layer?.borderWidth = 2
-        self.layer?.borderColor = NSColor.gray.cgColor
-        self.layer?.backgroundColor = .clear
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
-
-        let paragraphStyle = NSMutableParagraphStyle()
-        paragraphStyle.alignment = .center
-
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 16),
-            .foregroundColor: NSColor.gray,
-            .paragraphStyle: paragraphStyle
-        ]
-
-        let attributedString = NSAttributedString(string: placeholderText, attributes: attributes)
-        let textSize = attributedString.size()
-        let textRect = NSRect(
-            x: (bounds.width - textSize.width) / 2,
-            y: (bounds.height - textSize.height) / 2,
-            width: textSize.width,
-            height: textSize.height
-        )
-        attributedString.draw(in: textRect)
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        onClick?()
-    }
-
-    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        self.layer?.borderColor = NSColor.systemBlue.cgColor
-        self.layer?.backgroundColor = NSColor.systemBlue.withAlphaComponent(0.1).cgColor
-        return .copy
-    }
-
-    override func draggingExited(_ sender: NSDraggingInfo?) {
-        self.layer?.borderColor = NSColor.gray.cgColor
-        self.layer?.backgroundColor = .clear
-    }
-
-    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        self.layer?.borderColor = NSColor.gray.cgColor
-        self.layer?.backgroundColor = .clear
-
-        guard let pasteboard = sender.draggingPasteboard.propertyList(forType: .fileURL) as? String,
-              let url = URL(string: pasteboard) else {
-            return false
-        }
-
-        let path = url.path
-        let fileManager = FileManager.default
-
-        if fileManager.fileExists(atPath: path) {
-            if fileManager.isDirectory(path: path) {
-                onDrop?(path)
-                return true
-            } else if path.hasSuffix(".theme") {
-                onDrop?(path)
-                return true
+    private func receiveDrop(_ items: [NSItemProvider]) -> Bool {
+        guard !busy, items.count == 1, let item = items.first,
+              item.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) else { return false }
+        item.loadDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { data, _ in
+            DispatchQueue.main.async {
+                guard !busy else { return }
+                select(data.flatMap { URL(dataRepresentation: $0, relativeTo: nil) })
             }
         }
-
-        return false
+        return true
     }
-}
 
-extension FileManager {
-    func isDirectory(path: String) -> Bool {
-        var isDirectory: ObjCBool = false
-        fileExists(atPath: path, isDirectory: &isDirectory)
-        return isDirectory.boolValue
+    private func select(_ url: URL?) {
+        output = nil
+        guard let url = url, url.isFileURL, operation.accepts(url) else {
+            source = nil
+            failure = operation.inputLabel
+            return
+        }
+        source = url
+        failure = nil
+    }
+
+    private func run() {
+        guard !busy, let input = source else { return }
+        busy = true
+        output = nil
+        failure = nil
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = runPythonScript(mode: operation.rawValue, path: input.path)
+            DispatchQueue.main.async {
+                busy = false
+                if result.success, let path = result.outputFile ?? result.outputFolder {
+                    output = URL(fileURLWithPath: path)
+                    source = nil
+                } else {
+                    failure = result.error ?? (operation.label + "失败")
+                }
+            }
+        }
     }
 }
 
@@ -400,7 +177,7 @@ func runPythonScript(mode: String, path: String, parentPath: String? = nil) -> P
         return result
     }
 
-    var args = [scriptPath, mode, path]
+    var args = ["-I", "-B", scriptPath, mode, path]
     if let parent = parentPath {
         args.append(parent)
     }
@@ -409,54 +186,29 @@ func runPythonScript(mode: String, path: String, parentPath: String? = nil) -> P
     process.executableURL = URL(fileURLWithPath: pythonPath)
     process.arguments = args
 
-    let outputPipe = Pipe()
-    process.standardOutput = outputPipe
-    let errorPipe = Pipe()
-    process.standardError = errorPipe
+    // The CLI returns exactly one JSON object. One stream also drains interpreter
+    // startup errors without blocking on a second full pipe.
+    let stream = Pipe()
+    process.standardOutput = stream
+    process.standardError = stream
 
     do {
         try process.run()
-
-        // 先读完管道再等待进程退出，避免子进程输出超过管道缓冲时互相等待
-        let outputData = outputPipe.fileHandleForReading.readDataToEndOfFile()
-        let errorData = errorPipe.fileHandleForReading.readDataToEndOfFile()
+        let data = stream.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
-
-        var jsonParsed = false
-
-        if let output = String(data: outputData, encoding: .utf8), !output.isEmpty {
-            if let jsonData = output.data(using: .utf8),
-               let json = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] {
-                jsonParsed = true
-                result.success = json["success"] as? Bool ?? false
-                result.message = json["message"] as? String
-                result.error = json["error"] as? String
-                result.outputFolder = json["output_folder"] as? String
-                result.outputFile = json["output_file"] as? String
+        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            result.success = process.terminationStatus == 0 && json["success"] as? Bool == true
+            result.message = json["message"] as? String
+            result.error = json["error"] as? String
+            result.outputFolder = json["output_folder"] as? String
+            result.outputFile = json["output_file"] as? String
+        } else {
+            let raw = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            if raw.contains("developer tools") || raw.contains("Command Line Tools") {
+                result.error = "请先安装 Xcode 命令行工具"
+            } else {
+                result.error = raw.isEmpty ? "未收到处理结果" : raw
             }
-        }
-
-        if let errorOutput = String(data: errorData, encoding: .utf8), !errorOutput.isEmpty {
-            if result.error == nil {
-                result.error = errorOutput.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-        }
-
-        if process.terminationStatus != 0 {
-            result.success = false
-            if result.error == nil {
-                result.error = "脚本执行失败，退出码: \(process.terminationStatus)"
-            }
-        }
-
-        if !jsonParsed && result.success {
-            result.success = false
-        }
-
-        // macOS 12.3 起系统不再内置 python3，/usr/bin/python3 是触发安装引导的垫片
-        if !result.success, let err = result.error,
-           err.contains("developer tools") || err.contains("Command Line Tools") || err.contains("license") {
-            result.error = "未安装 Xcode Command Line Tools，无法运行 Python。请在终端执行 xcode-select --install 后重试\n\n原始错误: \(err)"
         }
 
     } catch {
